@@ -231,16 +231,139 @@ static void installSheets(void) {
 // the older one's layout manager as it is made and ends the app, and stumbles again where that is answered. So the view gets a container of
 // the older engine over the same text. The app's own layout manager stays on that text too, and the view names it.
 static char newerLayout;
+static char boundViews15;
+static char pendingResize15;
+static _Thread_local int syncingText15;
+
 static NSTextLayoutManager *newerManagerForView(UITextView *view) {
     return objc_getAssociatedObject(view, &newerLayout);
 }
 
+static void refreshBridgedTextView15(UITextView *view) {
+    if (!view) return;
+    NSTextContainer *box = view.textContainer;
+    if (box && !view.scrollEnabled) {
+        box.heightTracksTextView = NO;
+        CGFloat w = view.bounds.size.width > 0 ? view.bounds.size.width : box.size.width;
+        if (w <= 0) w = 10000;
+        if (box.size.height < 1e6 || fabs(box.size.width - w) > 0.5)
+            box.size = CGSizeMake(w, 10000000);
+    }
+    [view.layoutManager ensureLayoutForTextContainer:box];
+    [view invalidateIntrinsicContentSize];
+    [view setNeedsLayout];
+    if (objc_getAssociatedObject(view, &pendingResize15)) return;
+    NSObject *ticket = [NSObject new];
+    objc_setAssociatedObject(view, &pendingResize15, ticket, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UITextView *weakView = view;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UITextView *v = weakView;
+        if (!v || objc_getAssociatedObject(v, &pendingResize15) != ticket) return;
+        objc_setAssociatedObject(v, &pendingResize15, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!v.window) return;
+        [v invalidateIntrinsicContentSize];
+        [v setNeedsLayout];
+        Class cellCls = objc_getClass("UICollectionViewCell"), cvCls = objc_getClass("UICollectionView");
+        UIView *cell = v.superview;
+        while (cell && (!cellCls || ![cell isKindOfClass:cellCls])) cell = cell.superview;
+        if (!cell) return;
+        [cell setNeedsLayout];
+        UIView *cvView = cell.superview;
+        while (cvView && (!cvCls || ![cvView isKindOfClass:cvCls])) cvView = cvView.superview;
+        if (!cvView) return;
+        UICollectionView *cv = (UICollectionView *)cvView;
+        UICollectionViewLayout *cvLayout = cv.collectionViewLayout;
+        if (!cvLayout) return;
+        NSIndexPath *ip = [cv indexPathForCell:(UICollectionViewCell *)cell];
+        Class ctxCls = [[cvLayout class] invalidationContextClass];
+        UICollectionViewLayoutInvalidationContext *ctx = ctxCls ? [ctxCls new] : nil;
+        if (ctx && ip) {
+            [ctx invalidateItemsAtIndexPaths:@[ip]];
+            [cvLayout invalidateLayoutWithContext:ctx];
+        } else {
+            [cvLayout invalidateLayout];
+        }
+    });
+}
+
+static void bindViewToObject15(UITextView *view, id target) {
+    if (!view || !target) return;
+    NSHashTable<UITextView *> *views = objc_getAssociatedObject(target, &boundViews15);
+    if (!views) {
+        views = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(target, &boundViews15, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [views addObject:view];
+}
+
+static void syncContentToViews15(NSTextContentStorage *content) {
+    if (!content || syncingText15) return;
+    NSHashTable<UITextView *> *views = objc_getAssociatedObject(content, &boundViews15);
+    if (!views.count) return;
+    NSAttributedString *latest = content.attributedString;
+    syncingText15++;
+    for (UITextView *view in [views allObjects]) {
+        if (!view) continue;
+        NSTextStorage *dst = view.textStorage;
+        if (dst && latest && (content.textStorage != dst || dst.length != latest.length || ![dst.string isEqualToString:latest.string])) {
+            [dst setAttributedString:latest];
+        }
+        if (NSThread.isMainThread) refreshBridgedTextView15(view);
+        else {
+            __weak UITextView *wv = view;
+            dispatch_async(dispatch_get_main_queue(), ^{ refreshBridgedTextView15(wv); });
+        }
+    }
+    syncingText15--;
+}
+
+static void hookTextKit2Updates15(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cs = objc_getClass("NSTextContentStorage");
+        if (cs) {
+            for (NSString *name in @[@"setAttributedString:", @"setTextStorage:"]) {
+                SEL sel = NSSelectorFromString(name);
+                Method m = class_getInstanceMethod(cs, sel);
+                if (!m) continue;
+                void (*orig)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(m);
+                method_setImplementation(m, imp_implementationWithBlock(^(id self, id arg) {
+                    orig(self, sel, arg);
+                    syncContentToViews15((NSTextContentStorage *)self);
+                }));
+            }
+            SEL proc = NSSelectorFromString(@"processEditingForTextStorage:edited:range:changeInLength:invalidatedRange:");
+            Method pm = class_getInstanceMethod(cs, proc);
+            if (pm) {
+                void (*orig)(id, SEL, id, NSUInteger, NSRange, NSInteger, NSRange) = (void (*)(id, SEL, id, NSUInteger, NSRange, NSInteger, NSRange))method_getImplementation(pm);
+                method_setImplementation(pm, imp_implementationWithBlock(^(id self, id st, NSUInteger ed, NSRange r, NSInteger d, NSRange inv) {
+                    orig(self, proc, st, ed, r, d, inv);
+                    syncContentToViews15((NSTextContentStorage *)self);
+                }));
+            }
+        }
+        Class lm = objc_getClass("NSTextLayoutManager");
+        SEL rep = NSSelectorFromString(@"replaceTextContentManager:");
+        Method rm = lm ? class_getInstanceMethod(lm, rep) : NULL;
+        if (rm) {
+            void (*orig)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(rm);
+            method_setImplementation(rm, imp_implementationWithBlock(^(id self, id next) {
+                orig(self, rep, next);
+                if ([next isKindOfClass:objc_getClass("NSTextContentStorage")]) {
+                    NSHashTable<UITextView *> *views = objc_getAssociatedObject(self, &boundViews15);
+                    for (UITextView *v in [views allObjects]) bindViewToObject15(v, next);
+                    syncContentToViews15((NSTextContentStorage *)next);
+                }
+            }));
+        }
+    });
+}
+
 static void olderTextEngine(void) {
+    hookTextKit2Updates15();
     SEL make = @selector(initWithFrame:textContainer:);
     Method method = class_getInstanceMethod(UITextView.class, make);
     if (!method) return;
-    // An initializer takes over the object it is sent to: the pointers keep ARC out of that. The classes are asked for by name, because on the
-    // Mac, where this is compiled, they are AppKit's.
     __block void *(*old)(void *, SEL, CGRect, void *) = (void *(*)(void *, SEL, CGRect, void *))method_getImplementation(method);
     method_setImplementation(method, imp_implementationWithBlock(^void *(void *self, CGRect frame, __unsafe_unretained NSTextContainer *given) {
         NSTextLayoutManager *newer = given.textLayoutManager;
@@ -248,18 +371,28 @@ static void olderTextEngine(void) {
         NSTextContentStorage *content = (NSTextContentStorage *)newer.textContentManager;
         const BOOL shared = [content isKindOfClass:objc_getClass("NSTextContentStorage")];
         NSTextStorage *text = shared ? content.textStorage : nil;
-        if (!text) { text = [objc_getClass("NSTextStorage") new]; if (shared) content.textStorage = text; }
+        if (!text) {
+            text = [objc_getClass("NSTextStorage") new];
+            if (shared) {
+                if (content.attributedString.length) [text setAttributedString:content.attributedString];
+                content.textStorage = text;
+            }
+        }
         NSTextContainer *older = [(NSTextContainer *)[objc_getClass("NSTextContainer") alloc] initWithSize:given.size];
         older.lineFragmentPadding = given.lineFragmentPadding; older.maximumNumberOfLines = given.maximumNumberOfLines; older.lineBreakMode = given.lineBreakMode;
         older.exclusionPaths = given.exclusionPaths; older.widthTracksTextView = given.widthTracksTextView; older.heightTracksTextView = given.heightTracksTextView;
         NSLayoutManager *layout = [objc_getClass("NSLayoutManager") new];
         [layout addTextContainer:older]; [text addLayoutManager:layout];
-        void *view = old(self, make, frame, (__bridge void *)older);
-        if (view) objc_setAssociatedObject((__bridge id)view, &newerLayout, newer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return view;
+        void *raw = old(self, make, frame, (__bridge void *)older);
+        if (raw) {
+            UITextView *view = (__bridge UITextView *)raw;
+            objc_setAssociatedObject(view, &newerLayout, newer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            bindViewToObject15(view, newer);
+            if (shared) bindViewToObject15(view, content);
+        }
+        return raw;
     }));
 }
-
 static void installViews(void) {
     add("UIView", "anchorPoint", ^CGPoint(UIView *self) { return self.layer.anchorPoint; }, "{CGPoint=dd}@:", NO);
     add("UIView", "setAnchorPoint:", ^(UIView *self, CGPoint point) { self.layer.anchorPoint = point; }, "v@:{CGPoint=dd}", NO);
