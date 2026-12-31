@@ -1,0 +1,34 @@
+name: build-gemini-fix-ios15
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest Xcode and install tools
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE"
+          fi
+          swift --version
+          brew install opus ldid
+          pip3 install --break-system-packages numpy
+
+      - name: Prepare iOS 15.6 and iOS 16.7 declarations
+        run: |
+          bash scripts/ios15_baseline.sh 19G71
+          bash scripts/ios15_baseline.sh 20H19
+
+      - name: Build EncoreApps16.dylib for iOS 15
+        run: |
+          export ENCORE_OPUS_PREFIX="$(brew --prefix opus)"
+          python3 scripts/build_lite.py --ios15 --prepared
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EncoreApps16-ios15
+          path: build/ios15/19G71/compat/EncoreApps16.dylib
