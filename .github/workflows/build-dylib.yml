@@ -15,13 +15,24 @@ jobs:
             sudo xcode-select -s "$LATEST_XCODE"
           fi
           swift --version
-          brew install opus ldid
+          brew install opus ldid blacktop/tap/ipsw
           pip3 install --break-system-packages numpy
 
-      - name: Prepare iOS 15.6 and iOS 16.7 declarations
+      - name: Prepare iOS 15.0, 15.6 and 16.7 declarations
         run: |
           bash scripts/ios15_baseline.sh 19G71
+          ipsw download ipsw --device iPhone8,1 --build 19A346 --dyld --output /tmp/ios150
+          CACHE=$(find /tmp/ios150 -type f -name "dyld_shared_cache_arm64" | head -n 1)
+          test -n "$CACHE"
+          python3 scripts/build_ios16_tbds.py --cache "$CACHE" --out build/ios15/19A346/tbds
+          rm -rf /tmp/ios150
           bash scripts/ios15_baseline.sh 20H19
+
+      - name: Fetch Swift 6.4.2 sources including Unicode stubs
+        run: |
+          python3 -c "from pathlib import Path; p = Path('scripts/modern/swiftrt/fetch_sources.sh'); p.write_text(p.read_text().replace('stdlib/public/SwiftShims', 'stdlib/public/SwiftShims stdlib/public/stubs/Unicode'))"
+          bash scripts/modern/swiftrt/fetch_sources.sh
+          test -f build/modern/swiftrt/swift-6.4.2/stdlib/public/stubs/Unicode/UnicodeData.cpp
 
       - name: Build EncoreApps16.dylib for iOS 15
         run: |
